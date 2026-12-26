@@ -1,0 +1,94 @@
+x-coordinator: &coordinator
+  build: .
+  depends_on:
+    redis:
+      condition: service_healthy
+  healthcheck:
+    test: ["CMD", "./build/keel_client", "localhost:50051", "stats"]
+    interval: 5s
+    timeout: 3s
+    retries: 12
+    start_period: 5s
+
+x-worker: &worker
+  build: .
+  depends_on:
+    coordinator:
+      condition: service_healthy
+  profiles: ["workers"]
+
+services:
+  redis:
+    image: redis:7-alpine
+    # AOF with fsync on every write: a Redis restart loses no committed checkpoint.
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "always"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+
+  # Two stateless coordinators. Either can serve any RPC; one holds the
+  # leadership lease and runs the expired-lease reaper.
+  coordinator:
+    <<: *coordinator
+    ports:
+      - "50051:50051"
+      - "9100:9100"
+    command: ["./build/keel_server", "0.0.0.0:50051", "redis", "6379", "5", "--id", "coordinator-a"]
+
+  coordinator-b:
+    <<: *coordinator
+    ports:
+      - "50052:50051"
+      - "9101:9100"
+    command: ["./build/keel_server", "0.0.0.0:50051", "redis", "6379", "5", "--id", "coordinator-b"]
+
+  dashboard:
+    build:
+      context: .
+      dockerfile: dashboard/Dockerfile
+    depends_on:
+      coordinator:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+    environment:
+      - COORDINATOR_ADDR=coordinator:50051
+
+  worker-a:
+    <<: *worker
+    command: ["./build/keel_worker", "coordinator:50051,coordinator-b:50051", "worker-a", "--sleep-ms", "120"]
+
+  worker-b:
+    <<: *worker
+    command: ["./build/keel_worker", "coordinator-b:50051,coordinator:50051", "worker-b", "--sleep-ms", "160"]
+
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    profiles: ["observability"]
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+
+  grafana:
+    image: grafana/grafana:11.1.0
+    profiles: ["observability"]
+    depends_on: [prometheus]
+    environment:
+      - GF_AUTH_ANONYMOUS_ENABLED=true
+      - GF_AUTH_ANONYMOUS_ORG_ROLE=Admin
+      - GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/var/lib/grafana/dashboards/keel.json
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3000:3000"
+
+volumes:
+  redis-data:
